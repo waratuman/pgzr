@@ -35,6 +35,9 @@ pub const Connection = struct {
     /// error.ServerError (e.g. retryable deadlock vs. poison data).
     last_error_code: [5]u8 = undefined,
     last_error_code_len: u8 = 0,
+    /// Set by close(). Makes a second close a no-op, so an owner that
+    /// closed the connection while reconnecting can still deinit safely.
+    closed: bool = false,
 
     pub const ConnectError = auth_mod.AuthError || std.mem.Allocator.Error ||
         Transport.ReadError || Transport.WriteError || TlsState.UpgradeError ||
@@ -575,6 +578,9 @@ pub const Connection = struct {
         try p.execPrepared(name, params);
         var cap = FirstRowCapture{ .conn = self };
         try p.sync(&cap, FirstRowCapture.onRow);
+        // "No row" is meaningful to callers, so a row lost to OOM must not
+        // look like one.
+        if (cap.out_of_memory) return error.OutOfMemory;
         return cap.result;
     }
 
@@ -611,6 +617,7 @@ pub const Connection = struct {
     const FirstRowCapture = struct {
         conn: *Connection,
         captured: bool = false,
+        out_of_memory: bool = false,
         result: QueryResult = .{
             .columns = undefined,
             .column_count = 0,
@@ -634,6 +641,7 @@ pub const Connection = struct {
             conn.result_buf.ensureTotalCapacity(conn.allocator, total) catch {
                 // Callbacks cannot return errors; on OOM report no columns
                 // rather than a partial row.
+                self.out_of_memory = true;
                 return;
             };
 
@@ -712,6 +720,8 @@ pub const Connection = struct {
     }
 
     pub fn close(self: *Connection) void {
+        if (self.closed) return;
+        self.closed = true;
         self.transport.close();
         self.send_buf.deinit(self.allocator);
         self.result_buf.deinit(self.allocator);

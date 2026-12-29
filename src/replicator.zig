@@ -22,6 +22,12 @@ pub const Replicator = struct {
     /// Timestamp (ms) of last status update sent.
     last_status_time_ms: i64 = 0,
 
+    /// Incremented after each successful reconnect. The server resends
+    /// everything after the last acknowledged LSN on a new connection, so
+    /// consumers holding partially received transactions must discard them
+    /// when this changes.
+    connection_epoch: u64 = 0,
+
     /// Atomic flag for cross-thread stop requests.
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -161,6 +167,7 @@ pub const Replicator = struct {
     }
 
     pub const NextError = protocol.ReadError || protocol.ReadBodyError || Transport.WriteError || error{
+        OutOfMemory,
         ServerError,
         ReconnectFailed,
     };
@@ -181,7 +188,12 @@ pub const Replicator = struct {
                 return result;
             } else |err| {
                 if (isConnectionError(err)) {
-                    self.reconnect() catch return error.ReconnectFailed;
+                    self.reconnect() catch {
+                        if (self.stop_flag.load(.acquire)) return null;
+                        return error.ReconnectFailed;
+                    };
+                    // Stopped while reconnecting.
+                    if (self.conn.closed) return null;
                     continue;
                 }
                 return err;
@@ -193,6 +205,8 @@ pub const Replicator = struct {
         while (true) {
             if (self.stop_flag.load(.acquire)) return null;
             if (self.endPositionReached()) return null;
+            // A failed reconnect leaves no socket to poll.
+            if (self.conn.closed) return error.ConnectionClosed;
 
             try self.maybeSendStatus();
 
@@ -294,6 +308,7 @@ pub const Replicator = struct {
         var attempts: u32 = 0;
 
         while (true) {
+            if (self.stop_flag.load(.acquire)) return;
             attempts += 1;
 
             if (self.config.max_reconnect_attempts > 0 and
@@ -304,16 +319,18 @@ pub const Replicator = struct {
             }
 
             std.log.info("Reconnecting (attempt {d})...", .{attempts});
-            self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake) catch {};
+            // Sleep in slices so stop() is honoured during long backoffs.
+            var slept: u64 = 0;
+            while (slept < delay_ms and !self.stop_flag.load(.acquire)) : (slept += 100) {
+                self.io.sleep(.fromMilliseconds(@intCast(@min(100, delay_ms - slept))), .awake) catch {};
+            }
+            if (self.stop_flag.load(.acquire)) return;
 
             // Try to establish a new connection
-            var conn = Connection.connect(self.allocator, self.io, self.config.conn) catch {
+            self.conn = Connection.connect(self.allocator, self.io, self.config.conn) catch {
                 delay_ms = @min(delay_ms * 2, self.config.max_reconnect_delay_ms);
                 continue;
             };
-            errdefer conn.close();
-
-            self.conn = conn;
 
             // Re-identify and start replication from last processed LSN
             self.identifySystem() catch {
@@ -337,6 +354,7 @@ pub const Replicator = struct {
 
             // Reset status timer so we send a fresh status soon
             self.last_status_time_ms = 0;
+            self.connection_epoch += 1;
 
             std.log.info("Reconnected successfully", .{});
             return;
@@ -344,7 +362,9 @@ pub const Replicator = struct {
     }
 
     fn readCopyBody(self: *Replicator, header: protocol.MessageHeader) NextError![]u8 {
-        return self.conn.readBodyGrowing(header) catch return error.ProtocolError;
+        // Errors pass through unchanged: a drop mid-body must still look like
+        // a connection error so auto_reconnect can act on it.
+        return self.conn.readBodyGrowing(header);
     }
 
     fn handleXLogData(self: *Replicator, body: []const u8) ?types.WalMessage {
@@ -425,6 +445,7 @@ pub const Replicator = struct {
 
     /// Send a standby status update to the server.
     pub fn sendStatus(self: *Replicator) NextError!void {
+        if (self.conn.closed) return error.ConnectionClosed;
         std.log.debug("sending status: processed_lsn={f} server_lsn={f}", .{
             self.last_processed_lsn,
             self.last_server_lsn,
@@ -457,3 +478,30 @@ pub const Replicator = struct {
         self.conn.close();
     }
 };
+
+test "a connection dropped mid-body is reported as a connection error" {
+    var source = @import("testing_fake.zig").Fake{ .server = false };
+    defer source.deinit();
+    try source.in.appendSlice(std.testing.allocator, "d\x00\x00\x00\x40w"); // truncated
+    var replicator: Replicator = .{
+        .conn = try source.conn(),
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .config = .{ .conn = .{ .user = "u", .database = "d" }, .slot_name = "s" },
+    };
+    defer replicator.deinit();
+    try std.testing.expectError(error.ConnectionClosed, replicator.next());
+}
+
+test "deinit after the connection was already closed" {
+    var source = @import("testing_fake.zig").Fake{ .server = false };
+    defer source.deinit();
+    var replicator: Replicator = .{
+        .conn = try source.conn(),
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .config = .{ .conn = .{ .user = "u", .database = "d" }, .slot_name = "s" },
+    };
+    replicator.conn.close(); // what a failed reconnect leaves behind
+    replicator.deinit();
+}

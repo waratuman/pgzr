@@ -8,7 +8,8 @@ dependencies.
 - Pure Zig, zero C dependencies
 - TCP, Unix socket, and TLS connections (require, verify-full)
 - SCRAM-SHA-256, MD5, and cleartext authentication
-- pgoutput protocol versions 1-4 (streaming, two-phase commit)
+- pgoutput protocol versions 1-4 decoding, including streaming. Two-phase
+  commit messages are decoded, but the ingest/processor pipeline rejects them
 - Extended query protocol: server-side prepared statements and pipelined
   execution (multiple statements per round trip)
 - WAL ingest and processing pipeline (store and replay WAL as an audit trail)
@@ -333,6 +334,7 @@ src/
   processor.zig   -- stage 2: read batches, decode pgoutput, write transactions/events/relation_snapshots
   schema.zig      -- DDL for pipeline tables (wal_batches, transactions, events, relation_snapshots)
   query.zig       -- SQL escaping helpers (strings, bytea, UUIDs, timestamps)
+  testing_fake.zig -- test-only scripted server for unit tests
   pg_types.zig    -- PostgreSQL OID-to-type-name lookup
   cabi.zig        -- C ABI exports for shared library (Ruby/Python FFI)
 examples/

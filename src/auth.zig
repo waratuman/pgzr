@@ -40,6 +40,7 @@ pub const AuthError = protocol.ReadError || protocol.ReadBodyError || Transport.
     UnsupportedAuthMethod,
     AuthenticationFailed,
     InvalidServerResponse,
+    ServerError,
 };
 
 /// Handle the authentication exchange.
@@ -53,6 +54,13 @@ pub fn authenticate(
     var buf: [4096]u8 = undefined;
 
     const header = try protocol.readHeader(transport);
+    // The server can refuse the startup message outright (pg_hba rejection,
+    // too many connections, unknown database): surface its message.
+    if (header.msg_type == protocol.MSG_ERROR) {
+        const err = protocol.parseError(try protocol.readBody(transport, header, &buf));
+        std.log.err("Server error: {s}: {s}", .{ err.code, err.message });
+        return error.ServerError;
+    }
     if (header.msg_type != protocol.MSG_AUTH) return error.ProtocolError;
     const body = try protocol.readBody(transport, header, &buf);
     const auth_type = std.mem.readInt(u32, body[0..4], .big);

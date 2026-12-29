@@ -31,6 +31,12 @@ pub const Processor = struct {
     current_txn_xid: u32,
     current_txn_timestamp: i64,
     current_txn_id: ?i64,
+    /// The current transaction is already in the destination (the source
+    /// replayed it), so its changes are skipped.
+    txn_duplicate: bool = false,
+
+    /// What run() should do about the last processOne failure.
+    recovery: Recovery = .fail,
 
     // Streaming context (proto v2+)
     current_stream_xid: ?u32,
@@ -56,6 +62,9 @@ pub const Processor = struct {
     // subtransaction abort can discard exactly its changes.
     stream_events: std.AutoHashMap(u32, std.ArrayListUnmanaged(StreamItem)),
     stream_metadata: std.AutoHashMap(u32, std.ArrayListUnmanaged(StreamItem)),
+    // Relations announced inside each streamed transaction. Their snapshots
+    // are written at stream_commit, when the commit LSN is known.
+    stream_relations: std.AutoHashMap(u32, std.ArrayListUnmanaged(u32)),
 
     // Reusable COPY stream buffer for flushPendingEvents.
     copy_buf: std.ArrayListUnmanaged(u8),
@@ -102,6 +111,18 @@ pub const Processor = struct {
         " WHERE id IN (SELECT id FROM grp UNION ALL SELECT id FROM members)" ++
         " RETURNING id, source_id, start_lsn, complete, data, relations";
 
+    const Recovery = enum {
+        /// The batch was parked in 'error'; carry on with the next one.
+        skip,
+        /// Transient server error; try again after a pause.
+        retry,
+        reconnect,
+        /// Not something the processor can fix.
+        fail,
+    };
+
+    const max_reconnect_delay_ms: u64 = 30_000;
+
     const StreamItem = struct {
         sub_xid: u32,
         data: []u8,
@@ -134,7 +155,9 @@ pub const Processor = struct {
 
     pub const InitError = Connection.ConnectError || Connection.QueryError || std.mem.Allocator.Error;
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: types.ProcessorConfig) InitError!Processor {
+    /// Connect to the destination, ensure the schema, and prepare the hot
+    /// path statements.
+    fn openDest(allocator: std.mem.Allocator, io: std.Io, config: types.ProcessorConfig) InitError!Connection {
         var dest_config = config.dest;
         dest_config.replication = false;
         var dest = try Connection.connect(allocator, io, dest_config);
@@ -148,16 +171,20 @@ pub const Processor = struct {
         try prep.prepare(stmt_claim, claim_group_sql);
         try prep.prepare(stmt_insert_txn, "INSERT INTO transactions (source_id, lsn, xid, committed_at)" ++
             " VALUES ($1::uuid, $2::bigint, $3::integer, $4::timestamptz)" ++
-            // DO UPDATE (a no-op overwrite of xid) instead of DO NOTHING so
-            // RETURNING always yields the row's id — on conflict included —
-            // avoiding a fallback SELECT round trip.
-            " ON CONFLICT (source_id, lsn, committed_at) DO UPDATE SET xid = EXCLUDED.xid RETURNING id");
+            // No row returned means the transaction is already stored. Its
+            // row and events commit atomically, so it can be skipped.
+            " ON CONFLICT (source_id, lsn, committed_at) DO NOTHING RETURNING id");
         try prep.prepare(stmt_insert_rel_snapshot, "INSERT INTO relation_snapshots" ++
             " (source_id, lsn, rel_oid, schema_name, table_name, replica_identity, columns)" ++
             " VALUES ($1::uuid, $2::bigint, $3::integer, $4, $5, $6::smallint, $7::jsonb)" ++
             " ON CONFLICT (source_id, rel_oid, lsn) DO NOTHING");
         try prep.prepare(stmt_delete_batches, "DELETE FROM wal_batches WHERE id = ANY($1::bigint[])");
         try prep.syncDiscard();
+        return dest;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: types.ProcessorConfig) InitError!Processor {
+        const dest = try openDest(allocator, io, config);
 
         return Processor{
             .dest = dest,
@@ -181,13 +208,14 @@ pub const Processor = struct {
             .pending_events = .empty,
             .stream_events = std.AutoHashMap(u32, std.ArrayListUnmanaged(StreamItem)).init(allocator),
             .stream_metadata = std.AutoHashMap(u32, std.ArrayListUnmanaged(StreamItem)).init(allocator),
+            .stream_relations = std.AutoHashMap(u32, std.ArrayListUnmanaged(u32)).init(allocator),
             .copy_buf = .empty,
             .probe_before_claim = true,
             .stop_flag = std.atomic.Value(bool).init(false),
         };
     }
 
-    pub const ProcessError = Connection.QueryError || std.mem.Allocator.Error || pgoutput.DecodeError || error{InvalidUuid};
+    pub const ProcessError = Connection.QueryError || std.mem.Allocator.Error || pgoutput.DecodeError || error{ InvalidUuid, TwoPhaseUnsupported };
 
     /// Process one pending batch group. Returns true if a batch was claimed,
     /// false if no pending batches were found.
@@ -203,8 +231,15 @@ pub const Processor = struct {
         // trip. The claim re-checks under lock, so a stale probe result is
         // harmless — a miss is caught next poll, a false hit yields an
         // empty claim.
+        self.recovery = .fail;
+        // A reconnect interrupted by stop() leaves no connection.
+        if (self.dest.closed) return error.ConnectionClosed;
+
         if (self.probe_before_claim) {
-            const probe = try self.dest.execPreparedWithResult(stmt_probe, &.{});
+            const probe = self.dest.execPreparedWithResult(stmt_probe, &.{}) catch |err| {
+                self.recovery = self.classifyFailure(err, false);
+                return err;
+            };
             if (probe.column_count == 0) return false;
         }
 
@@ -231,6 +266,7 @@ pub const Processor = struct {
             // them no-ops. markBatchesError runs post-rollback
             // (autocommit) so it is not undone by the rollback.
             const park = self.shouldParkBatches(err);
+            self.recovery = self.classifyFailure(err, park and self.pending_batch_ids.items.len > 0);
             _ = self.dest.simpleQuery("ROLLBACK") catch {};
             if (park) self.markBatchesError();
             self.resetBatchState();
@@ -252,6 +288,7 @@ pub const Processor = struct {
             // so the next cycle starts clean instead of replaying stale
             // pending_data/pending_events against a new claim. The
             // ROLLBACK is a no-op if the transaction already ended.
+            self.recovery = self.classifyFailure(err, false);
             _ = self.dest.simpleQuery("ROLLBACK") catch {};
             self.resetBatchState();
             return err;
@@ -285,6 +322,24 @@ pub const Processor = struct {
         };
     }
 
+    /// Must run before ROLLBACK, which clears the stored SQLSTATE.
+    fn classifyFailure(self: *Processor, err: anyerror, parked: bool) Recovery {
+        switch (err) {
+            error.ConnectionClosed, error.ReadFailed, error.WriteFailed => return .reconnect,
+            error.OutOfMemory, error.Canceled, error.ProtocolError => return .fail,
+            error.ServerError => {
+                const code = self.dest.lastServerErrorCode() orelse return .fail;
+                if (isRetryableSqlState(code)) return .retry;
+                // Only data and constraint errors are specific to one batch.
+                // Others (permissions, missing table) would park the whole
+                // queue one batch at a time.
+                const data_error = std.mem.startsWith(u8, code, "22") or std.mem.startsWith(u8, code, "23");
+                return if (parked and data_error) .skip else .fail;
+            },
+            else => return if (parked) .skip else .fail,
+        }
+    }
+
     /// Discard all per-batch state after a failed cycle: claimed ids,
     /// assembled batch data, buffered events, metadata chunks, and any
     /// mid-transaction decode state.
@@ -295,6 +350,7 @@ pub const Processor = struct {
         self.clearStreamBuffers();
         self.current_txn_id = null;
         self.current_stream_xid = null;
+        self.txn_duplicate = false;
     }
 
     /// One row captured by the group claim, owned copies of the data the
@@ -515,16 +571,18 @@ pub const Processor = struct {
                     self.current_txn_timestamp = begin.timestamp;
                     self.clearMetadataChunks();
                     self.clearPendingEvents();
-                    self.current_txn_id = try self.insertTransaction(begin.final_lsn);
+                    try self.beginTransaction(begin.final_lsn);
                 },
-                .commit => {
-                    try self.flushPendingEvents();
-                    try self.flushMetadata();
-                    self.current_txn_id = null;
-                },
+                .commit => try self.finishTransaction(),
                 .relation => |rel| {
                     try self.updateRelationCache(rel);
-                    try self.insertRelationSnapshot(rel);
+                    if (self.current_stream_xid) |top| {
+                        const gop = try self.stream_relations.getOrPut(top);
+                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                        try gop.value_ptr.append(self.allocator, rel.oid);
+                    } else {
+                        try self.insertRelationSnapshot(rel.oid);
+                    }
                     if (self.config.metadata_table) |mt| {
                         if (std.mem.eql(u8, rel.name, mt)) {
                             self.metadata_table_oid = rel.oid;
@@ -580,12 +638,15 @@ pub const Processor = struct {
                     self.current_txn_lsn = sc.lsn;
                     self.current_txn_xid = sc.xid;
                     self.current_txn_timestamp = sc.timestamp;
-                    self.current_txn_id = try self.insertTransaction(sc.lsn);
-                    try self.adoptStreamBuffers(sc.xid);
-                    try self.flushPendingEvents();
-                    try self.flushMetadata();
                     self.current_stream_xid = null;
-                    self.current_txn_id = null;
+                    try self.beginTransaction(sc.lsn);
+                    if (self.stream_relations.fetchRemove(sc.xid)) |entry| {
+                        var oids = entry.value;
+                        defer oids.deinit(self.allocator);
+                        for (oids.items) |oid| try self.insertRelationSnapshot(oid);
+                    }
+                    try self.adoptStreamBuffers(sc.xid);
+                    try self.finishTransaction();
                 },
                 .stream_abort => |sa| {
                     // A top-level abort discards the whole transaction; a
@@ -599,29 +660,15 @@ pub const Processor = struct {
                     }
                     self.current_stream_xid = null;
                 },
-                // Proto v3: two-phase commit
-                .begin_prepare => |bp| {
-                    self.current_txn_lsn = bp.lsn;
-                    self.current_txn_xid = bp.xid;
-                    self.current_txn_timestamp = bp.timestamp;
-                    self.clearMetadataChunks();
-                    self.current_txn_id = try self.insertTransaction(bp.lsn);
-                },
-                .prepare => {
-                    // Prepared but not yet committed — keep txn state
-                },
-                .commit_prepared => {
-                    try self.flushPendingEvents();
-                    try self.flushMetadata();
-                    self.current_txn_id = null;
-                },
-                .rollback_prepared => {
-                    self.clearPendingEvents();
-                    self.current_txn_id = null;
-                },
-                .stream_prepare => {
-                    // Prepared within streaming — keep txn state
-                },
+                // Proto v3: two-phase commit. The prepare and its commit can
+                // land in different batches, which is not supported; fail
+                // loudly rather than drop the transaction's events.
+                .begin_prepare,
+                .prepare,
+                .commit_prepared,
+                .rollback_prepared,
+                .stream_prepare,
+                => return error.TwoPhaseUnsupported,
                 .message => |logical_msg| {
                     // Only transactional messages (flags bit 0) carry
                     // metadata for the surrounding transaction; a
@@ -656,19 +703,32 @@ pub const Processor = struct {
         };
 
         const result = try self.dest.execPreparedWithResult(stmt_insert_txn, &params);
-        if (result.column_count > 0 and result.columns[0].data.len > 0) {
-            return std.fmt.parseInt(i64, result.columns[0].data, 10) catch null;
-        }
-        return null;
+        if (result.column_count == 0) return null;
+        return std.fmt.parseInt(i64, result.columns[0].data, 10) catch return error.ProtocolError;
     }
 
-    fn insertRelationSnapshot(self: *Processor, rel: pgoutput.Relation) !void {
-        // Check if we already have a snapshot for this OID at this LSN
-        if (self.relations.get(rel.oid)) |owned| {
-            if (owned.snapshot_lsn != null and owned.snapshot_lsn.? == self.current_txn_lsn) {
-                return; // Already inserted for this LSN
-            }
+    fn beginTransaction(self: *Processor, lsn: u64) !void {
+        self.current_txn_id = try self.insertTransaction(lsn);
+        self.txn_duplicate = self.current_txn_id == null;
+    }
+
+    fn finishTransaction(self: *Processor) !void {
+        if (self.txn_duplicate) {
+            self.clearPendingEvents();
+            self.clearMetadataChunks();
+        } else {
+            try self.flushPendingEvents();
+            try self.flushMetadata();
         }
+        self.current_txn_id = null;
+        self.txn_duplicate = false;
+    }
+
+    /// Store the cached relation's definition as of the current transaction.
+    fn insertRelationSnapshot(self: *Processor, oid: u32) !void {
+        const rel = self.relations.get(oid) orelse return;
+        // Already inserted for this LSN
+        if (rel.snapshot_lsn != null and rel.snapshot_lsn.? == self.current_txn_lsn) return;
 
         // Build the JSONB columns array as plain JSON (bound as a
         // parameter, so no SQL-literal escaping layer).
@@ -946,6 +1006,12 @@ pub const Processor = struct {
                 .columns = columns,
                 .snapshot_lsn = null,
             });
+
+            // The batch may not contain the Relation message (the source
+            // sends it once per session), so identify the metadata table here.
+            if (self.config.metadata_table) |mt| {
+                if (std.mem.eql(u8, table_str, mt)) self.metadata_table_oid = oid;
+            }
         }
     }
 
@@ -1065,6 +1131,10 @@ pub const Processor = struct {
             for (list.items) |item| self.allocator.free(item.data);
             list.deinit(self.allocator);
         }
+        if (self.stream_relations.fetchRemove(xid)) |entry| {
+            var list = entry.value;
+            list.deinit(self.allocator);
+        }
     }
 
     /// Discard the buffered changes of one aborted subtransaction,
@@ -1107,6 +1177,9 @@ pub const Processor = struct {
             entry.value_ptr.deinit(self.allocator);
         }
         self.stream_metadata.clearRetainingCapacity();
+        var rel_it = self.stream_relations.valueIterator();
+        while (rel_it.next()) |list| list.deinit(self.allocator);
+        self.stream_relations.clearRetainingCapacity();
     }
 
     fn clearMetadataChunks(self: *Processor) void {
@@ -1161,6 +1234,8 @@ pub const Processor = struct {
         old_tuple: ?[]const pgoutput.ColumnData,
         sub_xid: ?u32,
     ) !void {
+        if (self.txn_duplicate and self.current_stream_xid == null) return;
+
         const rel = if (relation_oid != 0) self.relations.get(relation_oid) else null;
 
         // Compute identity digests
@@ -1246,7 +1321,8 @@ pub const Processor = struct {
     fn flushPendingEvents(self: *Processor) !void {
         if (self.pending_events.items.len == 0) return;
 
-        const txn_id = self.current_txn_id orelse try self.lookupTransactionId();
+        // Events without a Begin in the same group: the batch is malformed.
+        const txn_id = self.current_txn_id orelse return error.InvalidMessage;
 
         // Binary timestamptz is microseconds since 2000-01-01 UTC — exactly
         // the pgoutput commit timestamp. Clamp to the Unix epoch to match
@@ -1293,27 +1369,6 @@ pub const Processor = struct {
         self.copy_buf.clearRetainingCapacity();
     }
 
-    /// Resolve the current transaction's id when insertTransaction did not
-    /// return one. Preserves the pre-COPY fallback (a per-row subquery in
-    /// the INSERT); with COPY the id must be resolved client-side.
-    fn lookupTransactionId(self: *Processor) !i64 {
-        var sql: std.ArrayListUnmanaged(u8) = .empty;
-        defer sql.deinit(self.allocator);
-
-        try sql.appendSlice(self.allocator, "SELECT id FROM transactions WHERE source_id=");
-        try query_mod.appendEscapedUuid(&sql, self.allocator, self.sourceId());
-        try sql.appendSlice(self.allocator, " AND lsn=");
-        try query_mod.appendIntValue(&sql, self.allocator, self.current_txn_lsn);
-        try sql.appendSlice(self.allocator, " AND committed_at=");
-        try query_mod.appendTimestamp(&sql, self.allocator, self.current_txn_timestamp);
-
-        const result = try self.dest.simpleQuery(sql.items);
-        if (result.column_count > 0 and result.columns[0].data.len > 0) {
-            return std.fmt.parseInt(i64, result.columns[0].data, 10) catch return error.ServerError;
-        }
-        return error.ServerError;
-    }
-
     fn clearPendingEvents(self: *Processor) void {
         for (self.pending_events.items) |frag| {
             self.allocator.free(frag);
@@ -1326,13 +1381,47 @@ pub const Processor = struct {
     }
 
     /// Main processing loop. Processes pending batches until stopped.
-    /// When no batches are pending, sleeps for poll_interval_ms.
+    /// When no batches are pending, sleeps for poll_interval_ms. Carries on
+    /// after a batch is parked for bad data, retries transient errors, and
+    /// reconnects a lost connection. Other errors are returned.
     pub fn run(self: *Processor) ProcessError!void {
         while (!self.stop_flag.load(.acquire)) {
-            const processed = try self.processOne();
-            if (!processed) {
-                self.io.sleep(.fromMilliseconds(@intCast(self.config.poll_interval_ms)), .awake) catch {};
-            }
+            const processed = self.processOne() catch |err| {
+                switch (self.recovery) {
+                    .skip => std.log.err("processor: parked a batch: {s}", .{@errorName(err)}),
+                    .retry => self.pause(self.config.poll_interval_ms),
+                    .reconnect => self.reconnect(),
+                    .fail => return err,
+                }
+                continue;
+            };
+            if (!processed) self.pause(self.config.poll_interval_ms);
+        }
+    }
+
+    /// Sleep, waking early if stop() is called.
+    fn pause(self: *Processor, ms: u64) void {
+        var slept: u64 = 0;
+        while (slept < ms and !self.stop_flag.load(.acquire)) : (slept += 100) {
+            self.io.sleep(.fromMilliseconds(@intCast(@min(100, ms - slept))), .awake) catch {};
+        }
+    }
+
+    /// Replace a dead destination connection, retrying until it succeeds or
+    /// stop() is called.
+    fn reconnect(self: *Processor) void {
+        self.dest.close();
+        var delay_ms: u64 = 100;
+        while (!self.stop_flag.load(.acquire)) {
+            self.pause(delay_ms);
+            if (self.stop_flag.load(.acquire)) return;
+            self.dest = openDest(self.allocator, self.io, self.config) catch |err| {
+                std.log.warn("processor: reconnect failed: {s}", .{@errorName(err)});
+                delay_ms = @min(delay_ms * 2, max_reconnect_delay_ms);
+                continue;
+            };
+            self.probe_before_claim = true;
+            return;
         }
     }
 
@@ -1359,6 +1448,7 @@ pub const Processor = struct {
         self.clearStreamBuffers();
         self.stream_events.deinit();
         self.stream_metadata.deinit();
+        self.stream_relations.deinit();
         self.copy_buf.deinit(self.allocator);
         self.dest.close();
     }
@@ -1548,4 +1638,75 @@ test "appendJsonStringPlain: long clean value uses vector fast path" {
     const value = unit ++ unit ++ unit ++ unit;
     try appendJsonStringPlain(&list, std.testing.allocator, value);
     try std.testing.expectEqualStrings("\"" ++ value ++ "\"", list.items);
+}
+
+// ── Tests (scripted peer, no server needed) ───────────────────────────
+
+const fake = @import("testing_fake.zig");
+
+fn testProcessor(f: *fake.Fake) !Processor {
+    const a = std.testing.allocator;
+    return .{
+        .dest = try f.conn(),
+        .allocator = a,
+        .io = std.testing.io,
+        .config = .{ .dest = .{ .user = "u", .database = "d" }, .metadata_table = "meta" },
+        .relations = .init(a),
+        .col_buf = undefined,
+        .tuple_buf = undefined,
+        .tuple_buf2 = undefined,
+        .current_source_id = null,
+        .current_txn_lsn = 0,
+        .current_txn_xid = 0,
+        .current_txn_timestamp = 0,
+        .current_txn_id = null,
+        .current_stream_xid = null,
+        .pending_data = .empty,
+        .pending_batch_ids = .empty,
+        .metadata_chunks = .empty,
+        .metadata_table_oid = null,
+        .pending_events = .empty,
+        .stream_events = .init(a),
+        .stream_metadata = .init(a),
+        .stream_relations = .init(a),
+        .copy_buf = .empty,
+        .probe_before_claim = true,
+        .stop_flag = .init(false),
+    };
+}
+
+fn runBatch(p: *Processor, messages: []const []const u8) !void {
+    const data = try fake.batch(messages);
+    defer std.testing.allocator.free(data);
+    try p.processBatch(data);
+}
+
+test "metadata table is recognised from the batch snapshot alone" {
+    var f = fake.Fake{};
+    defer f.deinit();
+    var p = try testProcessor(&f);
+    defer p.deinit();
+    try p.loadRelationsFromJson(
+        \\{"9":{"schema":"public","table":"meta","relreplident":100,"columns":[{"name":"data","oid":3802}]}}
+    );
+    try runBatch(&p, &.{ fake.begin, fake.insert(9), fake.commit });
+    try std.testing.expect(f.wrote("SET metadata"));
+    try std.testing.expect(!f.wrote("COPY events"));
+}
+
+test "a replayed transaction writes no events" {
+    var f = fake.Fake{ .no_rows = true }; // INSERT hit ON CONFLICT DO NOTHING
+    defer f.deinit();
+    var p = try testProcessor(&f);
+    defer p.deinit();
+    try runBatch(&p, &.{ fake.begin, fake.insert(5), fake.commit });
+    try std.testing.expect(!f.wrote("COPY events"));
+}
+
+test "two-phase messages are rejected, not dropped" {
+    var f = fake.Fake{};
+    defer f.deinit();
+    var p = try testProcessor(&f);
+    defer p.deinit();
+    try std.testing.expectError(error.TwoPhaseUnsupported, runBatch(&p, &.{fake.begin_prepare}));
 }

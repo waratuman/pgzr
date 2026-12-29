@@ -187,6 +187,38 @@ All notable changes to this project will be documented in this file.
   (StreamStart/StreamStop) and decodes streamed messages with the stream
   xid, matching the processor's behavior.
 
+- **Stopping mid-transaction no longer loses data.** The ingestor stores
+  only whole transaction groups on stop, deletes its source's unfinished
+  partial batches on start and reconnect, and no longer treats a unique
+  violation on part of a split group as "already stored". This assumes one
+  ingestor per `source_id`.
+
+- **The ingestor reports its final position when stopping**, so a clean
+  restart does not replay stored transactions.
+
+- **The processor skips transactions it has already written**, instead of
+  appending their events a second time.
+
+- **The metadata table is recognised in batches without a Relation
+  message** (after a restart, or on a second processor).
+
+- **Two-phase commit no longer drops events silently.** The ingestor stops
+  with `error.TwoPhaseUnsupported` before acknowledging anything, and the
+  processor parks stored batches that contain two-phase messages.
+
+- **Reconnect fixes.** Partially received transactions are discarded, a
+  drop inside a message body now reconnects, `stop()` interrupts the
+  backoff loop, and `deinit` after a failed reconnect no longer double
+  frees. New: `Replicator.connection_epoch`.
+
+- **`Processor.run` keeps going** after parking a batch for bad data,
+  retries transient server errors, and reconnects a lost connection.
+
+- **Server errors during startup are logged** and returned as
+  `ServerError` instead of `ProtocolError`.
+
+- **Relation snapshots of streamed transactions carry the commit LSN.**
+
 ## [0.4.2] - 2026-07-08
 
 ### Changed
